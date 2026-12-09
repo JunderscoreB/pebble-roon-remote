@@ -10,9 +10,10 @@ module.exports = [
       "type": "input",
       "messageKey": "bridge_ip",
       "defaultValue": "192.168.1.50",
-      "label": "Bridge IP Address",
+      "label": "Bridge Host / IP",
+      "description": "IP address or hostname (e.g. 192.168.1.50 or roon.example.com).",
       "attributes": {
-        "placeholder": "e.g. 192.168.1.50"
+        "placeholder": "e.g. 192.168.1.50 or roon.example.com"
       }
     },
     {
@@ -20,10 +21,18 @@ module.exports = [
       "messageKey": "bridge_port",
       "defaultValue": "3000",
       "label": "Bridge Port",
+      "description": "Leave blank to use the standard port (80 for HTTP, 443 for HTTPS).",
       "attributes": {
-        "placeholder": "e.g. 3000",
+        "placeholder": "3000 (or blank for 80/443)",
         "type": "number"
       }
+    },
+    {
+      "type": "toggle",
+      "messageKey": "bridge_https",
+      "defaultValue": false,
+      "label": "Use HTTPS",
+      "description": "Connect over HTTPS (required by some clients such as Gravel on GrapheneOS)."
     }
   ]
 },

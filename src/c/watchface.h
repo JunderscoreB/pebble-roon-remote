@@ -14,3 +14,6 @@ void watchface_show(int16_t vertical_offset);
 void watchface_show_centered(void);
 void watchface_hide(void);
 void watchface_set_date_visibility(bool visible);
+
+// Signals the watchface to inject the inline play/pause icon
+void watchface_set_playback_state(bool has_music, bool is_playing);

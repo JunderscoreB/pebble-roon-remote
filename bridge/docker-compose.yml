@@ -3,6 +3,12 @@ services:
     build: .
     container_name: pebble-roon-bridge
     network_mode: "host"
-    ports:
-      - "3000:3000"
+    environment:
+      # Change to any available port (default: 3000)
+      - PORT=${PORT:-3000}
+      # Optional: Enable native HTTPS by uncommenting these and mounting your certs below
+      # - SSL_CERT_PATH=/certs/fullchain.pem
+      # - SSL_KEY_PATH=/certs/privkey.pem
+    # volumes:
+    #   - ./certs:/certs:ro
     restart: unless-stopped

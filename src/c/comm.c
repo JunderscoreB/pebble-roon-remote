@@ -12,6 +12,8 @@
 #define CLAY_SUPPORTED 1
 #endif
 
+static AppTimer *s_watchdog_timer = NULL;
+
 static int get_tuple_int(Tuple *t) {
   if (!t) return -1;
   switch (t->length) {
@@ -31,6 +33,27 @@ void comm_send_command(const char *cmd) {
   if (result == APP_MSG_OK) {
     dict_write_cstring(iter, KEY_COMMAND, cmd);
     app_message_outbox_send();
+  }
+}
+
+static void watchdog_cb(void *data) {
+  s_watchdog_timer = NULL;
+  g_state.is_checking = false;
+  g_state.error_kind = ERROR_KIND_BRIDGE;
+  ui_update();
+}
+
+void comm_check_connection(void) {
+  if (!connection_service_peek_pebble_app_connection()) {
+    g_state.error_kind = ERROR_KIND_PHONE;
+    g_state.is_checking = false;
+    ui_update();
+  } else {
+    g_state.is_checking = true;
+    ui_update();
+    comm_send_command("retry_connection");
+    if (s_watchdog_timer) app_timer_cancel(s_watchdog_timer);
+    s_watchdog_timer = app_timer_register(6000, watchdog_cb, NULL);
   }
 }
 
@@ -176,14 +199,21 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
     if (g_state.enable_touch != requested_touch) {
       g_state.enable_touch = requested_touch;
       persist_write_bool(PERSIST_KEY_TOUCH, g_state.enable_touch);
+      subs_dirty = true;
     }
   }
 
   if ((t = dict_find(iterator, KEY_ERROR))) {
     if (get_tuple_int(t) == 1) {
+      g_state.error_kind = ERROR_KIND_BRIDGE;
       if (g_state.mode != MODE_ERROR) {
         g_state.mode = MODE_ERROR;
         app_start_disconnect_timer();
+        needs_update = true;
+      } else if (g_state.is_checking) {
+        g_state.is_checking = false;
+        if (s_watchdog_timer) { app_timer_cancel(s_watchdog_timer); s_watchdog_timer = NULL; }
+        input_extend_gesture_mode();
         needs_update = true;
       }
       if (needs_update) ui_update();
@@ -191,9 +221,12 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
     } else {
       if (g_state.mode == MODE_ERROR) {
         g_state.mode = MODE_TRACK;
+        g_state.error_kind = ERROR_KIND_NONE;
+        g_state.is_checking = false;
+        if (s_watchdog_timer) { app_timer_cancel(s_watchdog_timer); s_watchdog_timer = NULL; }
         app_mark_user_interaction();
+        input_extend_gesture_mode();
         needs_update = true;
-        if (g_state.scroll_mode == 1) ui_start_marquee();
       }
     }
   }
@@ -237,6 +270,10 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
     }
   }
 
+  if ((t = dict_find(iterator, KEY_VOLUME_MAX))) {
+    g_state.volume_max = get_tuple_int(t);
+  }
+
   #if ENABLE_VOLUME
   if ((t = dict_find(iterator, KEY_VOLUME_VAL))) {
     if (!g_state.ignore_vol_updates) {
@@ -271,5 +308,9 @@ void comm_init(void) {
 }
 
 void comm_deinit(void) {
+  if (s_watchdog_timer) {
+    app_timer_cancel(s_watchdog_timer);
+    s_watchdog_timer = NULL;
+  }
   app_message_deregister_callbacks();
 }

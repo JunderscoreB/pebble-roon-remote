@@ -1,13 +1,13 @@
 {
   "name": "pebble-roon-bridge",
-  "version": "1.3.0",
+  "version": "2.0.0",
   "description": "Bridge for Pebble Roon Remote",
   "main": "bridge-index.js",
   "scripts": {
     "start": "node bridge-index.js"
   },
   "dependencies": {
-    "express": "^4.18.2",
+    "express": "^4.21.2",
     "node-roon-api": "github:roonlabs/node-roon-api",
     "node-roon-api-status": "github:roonlabs/node-roon-api-status",
     "node-roon-api-transport": "github:roonlabs/node-roon-api-transport"

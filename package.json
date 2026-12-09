@@ -1,7 +1,7 @@
 {
   "name": "pebble-roon-remote",
   "author": "J_B",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "keywords": [
     "pebble-app"
   ],
@@ -10,6 +10,11 @@
     "displayName": "Roon Remote",
     "uuid": "54d30c83-9b7e-4d43-9828-56784d650123",
     "sdkVersion": "3",
+    "manifestVersion": 2,
+    "usesPermissions": [
+      "LocalNetwork",
+      "Internet"
+    ],
     "capabilities": [
       "configurable"
     ],
@@ -47,7 +52,8 @@
       "enable_accel_playpause": 17,
       "timeout_to_app_wf": 18,
       "suppress_gesture_quiet": 19,
-      "enable_flick_vibes": 20
+      "enable_flick_vibes": 20,
+      "volume_max": 21
     },
     "resources": {
       "media": [
@@ -88,6 +94,6 @@
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "dependencies": {
-    "@rebble/clay": "^1.0.3"
+    "@rebble/clay": "^1.1.0"
   }
 }

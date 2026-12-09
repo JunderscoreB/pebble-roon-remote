@@ -20,18 +20,50 @@ var g_lastData = {};
 var g_errorCount = 0;
 var g_isWatchIdle = false;
 
+// Volume Resync State
+var g_volSyncTimer = null;
+var g_forceVolSync = false;
+
 function getBridgeUrl() {
-  var ip = localStorage.getItem('bridge_ip') || DEFAULT_IP;
-  var port = localStorage.getItem('bridge_port') || DEFAULT_PORT;
-  ip = ip.trim().replace(/^https?:\/\//, '').replace(/\/+$/, '');
-  return "http://" + ip + ":" + port.trim() + "/";
+  var rawHost = (localStorage.getItem('bridge_ip') || DEFAULT_IP).trim();
+  var rawPort = localStorage.getItem('bridge_port');
+  var port = (rawPort === null) ? DEFAULT_PORT : rawPort.trim();
+  var rawHttps = localStorage.getItem('bridge_https');
+  var useHttps = (rawHttps === 'true' || rawHttps === '1' || rawHttps === true);
+
+  if (/^https:\/\//i.test(rawHost)) {
+    useHttps = true;
+    rawHost = rawHost.replace(/^https:\/\//i, '');
+  } else if (/^http:\/\//i.test(rawHost)) {
+    rawHost = rawHost.replace(/^http:\/\//i, '');
+  }
+
+  rawHost = rawHost.replace(/\/+$/, '');
+
+  var slashIdx = rawHost.indexOf('/');
+  var authority = (slashIdx === -1) ? rawHost : rawHost.substring(0, slashIdx);
+  var basePath = (slashIdx === -1) ? '' : rawHost.substring(slashIdx);
+
+  var isStandardPort = (useHttps && port === '443') || (!useHttps && port === '80');
+  if (port && !isStandardPort && !/:\d+$/.test(authority)) {
+    authority = authority + ':' + port;
+  }
+
+  return (useHttps ? 'https://' : 'http://') + authority + basePath + '/';
 }
 
 function sendAppMessageQueue(dictionary) {
   if (g_messageQueue.length > 1) {
-    g_messageQueue.length = 1;
+    // Merge overlapping keys into the pending payload to ensure the newest
+    // state is transmitted without growing the queue
+    for (var key in dictionary) {
+      if (dictionary.hasOwnProperty(key)) {
+        g_messageQueue[1][key] = dictionary[key];
+      }
+    }
+  } else {
+    g_messageQueue.push(dictionary);
   }
-  g_messageQueue.push(dictionary);
   pumpQueue();
 }
 
@@ -53,6 +85,8 @@ function pumpQueue() {
                           if (g_retryCount >= 3) {
                             g_messageQueue.shift();
                             g_retryCount = 0;
+                            // Safety net: wipe the diff cache so the next poll triggers a full UI repaint
+                            g_lastData = {};
                           }
                           setTimeout(pumpQueue, 100);
                         }
@@ -80,7 +114,13 @@ function scheduleNextFetch() {
   var pollInterval = 30000;
 
   if (g_errorCount > 0) {
-    // Exponential backoff up to 60 seconds
+    var rawWf = localStorage.getItem('enable_watchface');
+    var isWfEnabled = (rawWf === 'true' || rawWf === '1' || rawWf === true);
+
+    // Completely silence background polling when watchface mode is resting
+    if (isWfEnabled) {
+      return;
+    }
     pollInterval = Math.min(60000, 3000 * Math.pow(2, g_errorCount));
   } else if (g_isPlaying) {
     pollInterval = g_isWatchIdle ? 10000 : 3000;
@@ -90,6 +130,10 @@ function scheduleNextFetch() {
 }
 
 function fetchStatus(isLaunch) {
+  if (g_pollTimer) {
+    clearTimeout(g_pollTimer);
+    g_pollTimer = null;
+  }
   var endpoint = (isLaunch === true) ? 'launch' : 'status';
   var req = new XMLHttpRequest();
   req.open('GET', getBridgeUrl() + endpoint, true);
@@ -154,6 +198,7 @@ function getBasePayload() {
 
 function sendErrorToWatch() {
   g_errorCount++;
+  g_lastData = {}; // Clear diff cache so the next successful ping sends all data
   sendAppMessageQueue({ 'error': 1 });
 }
 
@@ -171,19 +216,30 @@ function sendToWatch(responseText) {
     if (response.is_playing !== undefined) g_isPlaying = response.is_playing;
 
     var safeVolume = -1;
+    var volMax = 100;
     var isFixed = (response.is_fixed_volume === true);
 
     if (response.volume !== undefined && response.volume !== null) {
       if (typeof response.volume === 'object') {
         safeVolume = parseInt(response.volume.value, 10);
         if (response.volume.type === 'fixed') isFixed = true;
-      } else { safeVolume = parseInt(response.volume, 10); }
+
+        if (response.volume.hard_limit_max !== undefined && response.volume.hard_limit_max !== null) {
+          volMax = parseInt(response.volume.hard_limit_max, 10);
+        } else if (response.volume.max !== undefined && response.volume.max !== null) {
+          volMax = parseInt(response.volume.max, 10);
+        }
+      } else {
+        safeVolume = parseInt(response.volume, 10);
+      }
     } else if (response.volume_value !== undefined && response.volume_value !== null) {
       safeVolume = parseInt(response.volume_value, 10);
     } else if (response.level !== undefined && response.level !== null) {
       safeVolume = parseInt(response.level, 10);
     }
+
     if (isNaN(safeVolume)) safeVolume = -1;
+    if (isNaN(volMax)) volMax = 100;
 
     var newData = {
       zone_name: response.zone || "Unknown",
@@ -191,6 +247,7 @@ function sendToWatch(responseText) {
       artist: response.artist || "",
       is_playing: response.is_playing ? 1 : 0,
       volume_val: safeVolume,
+      volume_max: volMax,
       is_fixed: isFixed ? 1 : 0
     };
 
@@ -203,6 +260,19 @@ function sendToWatch(responseText) {
         payload[key] = newData[key];
         g_lastData[key] = newData[key];
       }
+    }
+
+    if (g_forceVolSync) {
+      payload['volume_val'] = newData.volume_val;
+      payload['volume_max'] = newData.volume_max;
+      payload['is_fixed'] = newData.is_fixed;
+
+      g_lastData['volume_val'] = newData.volume_val;
+      g_lastData['volume_max'] = newData.volume_max;
+      g_lastData['is_fixed'] = newData.is_fixed;
+
+      changed = true;
+      g_forceVolSync = false;
     }
 
     if (changed) {
@@ -221,13 +291,31 @@ Pebble.addEventListener('appmessage', function(e) {
   var command = e.payload['command'] || e.payload['KEY_COMMAND'] || e.payload['0'] || e.payload[0];
 
   if (command === "idle_true") { g_isWatchIdle = true; scheduleNextFetch(); return; }
-  if (command === "idle_false") { g_isWatchIdle = false; scheduleNextFetch(); return; }
+  if (command === "idle_false") {
+    g_isWatchIdle = false;
+    g_errorCount = 0;
+    g_lastData = {};
+    return fetchStatus(true);
+  }
+
+  if (command === "launch") {
+    g_errorCount = 0;
+    g_lastData = {};
+    g_isWatchIdle = false;
+    return fetchStatus(true);
+  }
 
   if (command === "retry_connection") {
     g_errorCount = 0;
+    g_lastData = {}; // Clear diff cache to ensure complete repaint
+    g_isWatchIdle = false; // Mark watch active
+    return fetchStatus(true);
+  }
+
+  if (command === "status") {
+    g_lastData = {};
     return fetchStatus(false);
   }
-  if (command === "status") return fetchStatus(false);
 
   var now = Date.now();
   var lastTime = g_lastCommandTimes[command] || 0;
@@ -242,6 +330,15 @@ Pebble.addEventListener('appmessage', function(e) {
   } else if ((command === "next" || command === "previous") && !g_isPlaying) {
     sendBridgeCommand(command);
     setTimeout(function() { sendBridgeCommand("pause"); }, 2500);
+  } else if (command === "vol_up" || command === "vol_down") {
+    sendBridgeCommand(command);
+
+    if (g_volSyncTimer) clearTimeout(g_volSyncTimer);
+
+    g_volSyncTimer = setTimeout(function() {
+      g_forceVolSync = true;
+      fetchStatus(false);
+    }, 1700);
   } else if (command) {
     sendBridgeCommand(command);
   }
@@ -266,15 +363,15 @@ Pebble.addEventListener('webviewclosed', function(e) {
 
     function extractVal(key) {
       if (responseDict[key] !== undefined) {
-        if (typeof responseDict[key] === 'object' && responseDict[key] !== null && 'value' in responseDict[key]) {
-          return responseDict[key].value.toString();
-        }
-        return responseDict[key].toString();
+        var val = (typeof responseDict[key] === 'object' && responseDict[key] !== null && 'value' in responseDict[key])
+          ? responseDict[key].value
+          : responseDict[key];
+        return (val === null || val === undefined) ? "" : val.toString();
       }
       return null;
     }
 
-    var keys = ['bridge_ip', 'bridge_port', 'font_size', 'scroll_text', 'timeout_app', 'timeout_disc', 'enable_touch', 'respect_quiet_time', 'enable_watchface', 'enable_accel_playpause', 'theme', 'timeout_to_app_wf', 'suppress_gesture_quiet', 'enable_flick_vibes'];
+    var keys = ['bridge_ip', 'bridge_port', 'bridge_https', 'font_size', 'scroll_text', 'timeout_app', 'timeout_disc', 'enable_touch', 'respect_quiet_time', 'enable_watchface', 'enable_accel_playpause', 'theme', 'timeout_to_app_wf', 'suppress_gesture_quiet', 'enable_flick_vibes'];
     keys.forEach(function(k) {
       var val = extractVal(k);
       if (val !== null) localStorage.setItem(k, val);

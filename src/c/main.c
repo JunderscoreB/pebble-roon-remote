@@ -47,18 +47,15 @@ void app_start_disconnect_timer(void) {
 static void bluetooth_callback(bool connected) {
   if (connected) {
     if (g_state.mode == MODE_ERROR) {
-      g_state.mode = MODE_TRACK;
-      app_cancel_idle_timers();
-      app_mark_user_interaction();
-      ui_update();
-      comm_send_command("status");
+      g_state.error_kind = ERROR_KIND_NONE;
+      comm_check_connection();
     }
   } else {
-    if (g_state.mode != MODE_ERROR) {
-      g_state.mode = MODE_ERROR;
-      app_start_disconnect_timer();
-      ui_update();
-    }
+    g_state.mode = MODE_ERROR;
+    g_state.error_kind = ERROR_KIND_PHONE;
+    g_state.is_checking = false;
+    app_start_disconnect_timer();
+    ui_update();
   }
 }
 
@@ -66,6 +63,7 @@ static void focus_handler(bool in_focus) {
   g_state.app_in_focus = in_focus;
   if (in_focus) {
     if (g_state.scroll_mode == 1) ui_start_marquee();
+    ui_update();
   } else {
     ui_stop_marquee();
   }
@@ -91,10 +89,14 @@ void app_update_subscriptions(void) {
   } else {
     accel_tap_service_unsubscribe();
   }
+
+  input_update_touch_subscription();
 }
 
 static void init(void) {
   g_state.mode = MODE_TRACK;
+  g_state.error_kind = ERROR_KIND_NONE;
+  g_state.is_checking = false;
   g_state.font_size = 1;
   g_state.scroll_mode = 0;
   g_state.enable_touch = true;
@@ -106,6 +108,7 @@ static void init(void) {
   g_state.enable_flick_vibes = true;
   g_state.app_in_focus = true;
   g_state.volume = -1;
+  g_state.volume_max = 100;
 
   if (persist_exists(PERSIST_KEY_FONT)) g_state.font_size = persist_read_int(PERSIST_KEY_FONT);
   if (persist_exists(PERSIST_KEY_SCROLL)) g_state.scroll_mode = persist_read_int(PERSIST_KEY_SCROLL);
@@ -139,10 +142,12 @@ static void init(void) {
 
   if (!connection_service_peek_pebble_app_connection()) {
     g_state.mode = MODE_ERROR;
+    g_state.error_kind = ERROR_KIND_PHONE;
+    g_state.is_checking = false;
     app_start_disconnect_timer();
     ui_update();
   } else {
-    comm_send_command("status");
+    comm_send_command("launch");
   }
 }
 

@@ -44,7 +44,7 @@ static AppTimer *s_vol_flash_timer = NULL;
 #endif
 
 // --- INTERNAL HELPERS ---
-static void safe_set_text(TextLayer *layer, char *text) {
+static void safe_set_text(TextLayer *layer, const char *text) {
   if (g_state.window_loaded && layer && text) text_layer_set_text(layer, text);
 }
 
@@ -147,12 +147,12 @@ void ui_apply_layout(void) {
 
   } else if (!g_state.gesture_mode_active) {
     layer_set_frame(bitmap_layer_get_layer(s_logo_layer), GRect(0, NATIVE_Y(4, 10, bounds.size.h), bounds.size.w, NATIVE_H(20, 20, bounds.size.h)));
-    layer_set_frame(s_status_layer, GRect(0, (bounds.size.h / 2) - 16, bounds.size.w, 32));
+    layer_set_hidden(s_status_layer, true);
 
-    int16_t status_bottom = (bounds.size.h / 2) + 16;
-    int16_t start_y = status_bottom + 4;
-
+    int16_t clock_bottom = NATIVE_Y(24, 30, bounds.size.h) + NATIVE_H(42, 42, bounds.size.h);
+    int16_t start_y = clock_bottom + 4;
     int16_t budget_h = bounds.size.h - start_y;
+
     int16_t track_y = start_y;
     int16_t track_h = 32;
     int16_t artist_y = start_y + track_h;
@@ -412,6 +412,33 @@ void ui_update() {
   bool hide_music = false;
   bool quiet_hide = false;
 
+  if (g_state.mode == MODE_ERROR) {
+    if (g_state.enable_watchface && is_error_resting) {
+      // UI concealed
+    } else {
+      ui_stop_marquee();
+      const char *retry_text = g_state.enable_watchface ? "Flick to retry" : "Press SELECT to retry";
+
+      if (g_state.error_kind == ERROR_KIND_PHONE) {
+        safe_set_text(s_track_layer, "Phone Disconnected");
+        safe_set_text(s_artist_layer, retry_text);
+      } else if (g_state.is_checking) {
+        safe_set_text(s_track_layer, "Checking...");
+        safe_set_text(s_artist_layer, "Looking for bridge");
+      } else {
+        safe_set_text(s_track_layer, "Bridge Not Found");
+        safe_set_text(s_artist_layer, retry_text);
+      }
+
+      if (s_zone_layer) layer_mark_dirty(s_zone_layer);
+      if (s_status_layer) layer_set_hidden(s_status_layer, true);
+    }
+    #if ENABLE_VOLUME
+    if (s_vol_layer) layer_set_hidden(text_layer_get_layer(s_vol_layer), true);
+    #endif
+    return;
+  }
+
   safe_set_text(s_track_layer, g_state.track_buf);
 
   if (strcmp(g_state.track_buf, "No Core") == 0) {
@@ -420,9 +447,13 @@ void ui_update() {
     safe_set_text(s_artist_layer, g_state.artist_buf);
   }
 
-  if (g_state.enable_watchface) {
-    bool no_music = (g_state.track_buf[0] == '\0' || strcmp(g_state.track_buf, "Waiting for Roon...") == 0 || strcmp(g_state.track_buf, "No Core") == 0);
+  bool no_music = (g_state.track_buf[0] == '\0' || strcmp(g_state.track_buf, "Waiting for Roon...") == 0 || strcmp(g_state.track_buf, "No Core") == 0);
+  bool is_idle_wf = (g_state.enable_watchface && !g_state.gesture_mode_active);
 
+  // Send watchface state to draw the inline play/pause icon when appropriate
+  watchface_set_playback_state(is_idle_wf && !no_music && !is_error_resting, g_state.is_playing);
+
+  if (g_state.enable_watchface) {
     #if !defined(PBL_BW)
     quiet_hide = (g_state.respect_quiet_time && quiet_time_is_active());
     #endif
@@ -451,7 +482,7 @@ void ui_update() {
       }
 
       if (s_status_layer) {
-        bool hide_status = (!g_state.gesture_mode_active && quiet_hide);
+        bool hide_status = (!g_state.gesture_mode_active);
         layer_set_hidden(s_status_layer, hide_status);
         layer_mark_dirty(s_status_layer);
       }
@@ -479,22 +510,6 @@ void ui_update() {
 
   if (s_back_layer) {
     layer_set_hidden(text_layer_get_layer(s_back_layer), !(g_state.enable_watchface && g_state.gesture_mode_active));
-  }
-
-  if (g_state.mode == MODE_ERROR) {
-    if (g_state.enable_watchface && is_error_resting) {
-      // UI concealed
-    } else {
-      ui_stop_marquee();
-      safe_set_text(s_track_layer, "Bridge Not Found");
-      safe_set_text(s_artist_layer, "Press SELECT to retry");
-      if (s_zone_layer) layer_mark_dirty(s_zone_layer);
-      if (s_status_layer) layer_set_hidden(s_status_layer, true);
-    }
-    #if ENABLE_VOLUME
-    if (s_vol_layer) layer_set_hidden(text_layer_get_layer(s_vol_layer), true);
-    #endif
-    return;
   }
 
   if (s_zone_layer) layer_mark_dirty(s_zone_layer);
@@ -539,6 +554,15 @@ void ui_flash_volume(int ms) {
   if (s_vol_flash_timer) app_timer_cancel(s_vol_flash_timer);
   s_vol_flash_timer = app_timer_register(ms, vol_flash_cb, NULL);
   ui_update();
+  #endif
+}
+
+void ui_pause_vol_flash_timer(void) {
+  #if ENABLE_VOLUME
+  if (s_vol_flash_timer) {
+    app_timer_cancel(s_vol_flash_timer);
+    s_vol_flash_timer = NULL;
+  }
   #endif
 }
 
@@ -632,8 +656,11 @@ void ui_window_load(Window *window) {
   s_custom_font_42 = fonts_load_custom_font(resource_get_handle(RESOURCE_ID_FONT_COMFORTAA_BOLD_42));
   watchface_init(root, g_state.theme == 1, s_custom_font_42);
 
+  s_logo_bitmap = gbitmap_create_with_resource(g_state.theme == 1 ? RESOURCE_ID_IMAGE_LOGO_LIGHT : RESOURCE_ID_IMAGE_LOGO_DARK);
   s_logo_layer = bitmap_layer_create(GRect(0, NATIVE_Y(4, 10, bounds.size.h), bounds.size.w, NATIVE_H(20, 20, bounds.size.h)));
   bitmap_layer_set_background_color(s_logo_layer, GColorClear);
+  bitmap_layer_set_bitmap(s_logo_layer, s_logo_bitmap);
+  bitmap_layer_set_compositing_mode(s_logo_layer, GCompOpSet);
   bitmap_layer_set_alignment(s_logo_layer, GAlignCenter);
   layer_add_child(root, bitmap_layer_get_layer(s_logo_layer));
 

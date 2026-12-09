@@ -12,7 +12,21 @@ var RoonApi          = require("node-roon-api"),
 RoonApiStatus    = require("node-roon-api-status"),
 RoonApiTransport = require("node-roon-api-transport"),
 express          = require("express"),
+fs               = require("fs"),
+http             = require("http"),
+https            = require("https"),
 app              = express();
+
+// Lightweight CORS headers for strict WebView/PebbleKit JS runtimes (e.g., Gravel)
+app.use((req, res, next) => {
+    res.header("Access-Control-Allow-Origin", "*");
+    res.header("Access-Control-Allow-Methods", "GET, OPTIONS");
+    res.header("Access-Control-Allow-Headers", "Cache-Control, Content-Type");
+    if (req.method === "OPTIONS") {
+        return res.sendStatus(204);
+    }
+    next();
+});
 
 var core;
 var zones = {};
@@ -29,20 +43,35 @@ function getSortedZones() {
     });
 }
 
-function selectPlayingOrFirstZone() {
+function selectPlayingOrFirstZone(forcePlaying) {
     var sorted = getSortedZones();
     if (sorted.length === 0) {
         current_zone_id = null;
         return;
     }
 
-    // Prevent the bridge from hijacking the remote if the current zone is valid but paused
-    if (current_zone_id && zones[current_zone_id]) {
+    // Filter all zones that are currently actively playing (already sorted alphabetically)
+    var playingZones = sorted.filter(z => z.state === "playing");
+
+    if (forcePlaying) {
+        if (playingZones.length > 0) {
+            current_zone_id = playingZones[0].zone_id;
+            console.log("-> Jumped to active playing zone: " + playingZones[0].display_name);
+            return;
+        }
+        // Nothing is playing: keep current zone if still valid, otherwise fall back to first alphabetically
+        if (current_zone_id && zones[current_zone_id]) {
+            return;
+        }
+        current_zone_id = sorted[0].zone_id;
+        console.log("-> Defaulted to first alphabetical zone: " + sorted[0].display_name);
         return;
     }
 
-    // Filter all zones that are currently actively playing
-    var playingZones = sorted.filter(z => z.state === "playing");
+    // Prevent the bridge from hijacking the remote during normal polling if the current zone is valid
+    if (current_zone_id && zones[current_zone_id]) {
+        return;
+    }
 
     if (playingZones.length > 0) {
         // Default to the first playing zone in alphabetical order
@@ -61,7 +90,7 @@ function selectPlayingOrFirstZone() {
 var roon = new RoonApi({
     extension_id:        'com.junderscoreb.pebble.remote',
     display_name:        "Pebble Roon Remote",
-    display_version:     "1.2.0",
+    display_version:     "2.0.0",
     publisher:           "J_B",
     email:               "dev@example.com",
     log_level:           "none",
@@ -194,7 +223,7 @@ app.get('/status', (req, res) => {
 });
 
 app.get('/launch', (req, res) => {
-    selectPlayingOrFirstZone();
+    selectPlayingOrFirstZone(true);
     res.json(buildStatus());
 });
 
@@ -304,6 +333,38 @@ app.get('/prev_zone', (req, res) => {
     res.json(buildStatus());
 });
 
-app.listen(3000, () => {
-    console.log('Pebble Bridge running on Port 3000');
-});
+// ---------------------------------------------------------
+// SERVER STARTUP (HTTP / OPTIONAL NATIVE HTTPS)
+// ---------------------------------------------------------
+var parsedPort = parseInt(process.env.PORT, 10);
+var PORT = (!isNaN(parsedPort) && parsedPort > 0 && parsedPort <= 65535) ? parsedPort : 3000;
+
+var sslCertPath = (process.env.SSL_CERT_PATH || "").trim();
+var sslKeyPath  = (process.env.SSL_KEY_PATH || "").trim();
+var sslCaPath   = (process.env.SSL_CA_PATH || "").trim();
+
+if (sslCertPath || sslKeyPath) {
+    if (!sslCertPath || !sslKeyPath) {
+        console.error("[Error] Both SSL_CERT_PATH and SSL_KEY_PATH must be set to enable HTTPS.");
+        process.exit(1);
+    }
+    try {
+        var sslOptions = {
+            cert: fs.readFileSync(sslCertPath),
+            key: fs.readFileSync(sslKeyPath)
+        };
+        if (sslCaPath) {
+            sslOptions.ca = fs.readFileSync(sslCaPath);
+        }
+        https.createServer(sslOptions, app).listen(PORT, () => {
+            console.log('Pebble Bridge running over HTTPS on Port ' + PORT);
+        });
+    } catch (err) {
+        console.error("[Error] Failed to load TLS certificate/key:", err.message);
+        process.exit(1);
+    }
+} else {
+    http.createServer(app).listen(PORT, () => {
+        console.log('Pebble Bridge running on Port ' + PORT);
+    });
+}

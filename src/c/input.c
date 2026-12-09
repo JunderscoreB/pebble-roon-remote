@@ -14,6 +14,34 @@ static AppTimer *s_gesture_mode_timer = NULL;
 static AppTimer *s_touch_hold_timer = NULL;
 static AppTimer *s_vol_ready_timer = NULL;
 static AppTimer *s_play_ignore_timer = NULL;
+static AppTimer *s_check_cooldown_timer = NULL;
+
+static bool s_check_cooldown = false;
+static bool s_touch_subscribed = false;
+
+#if ENABLE_VOLUME
+static void touch_handler(const TouchEvent *event, void *context);
+#endif
+
+void input_update_touch_subscription(void) {
+  if (!touch_service_is_enabled()) {
+    s_touch_subscribed = false;
+    return;
+  }
+
+  bool should_subscribe = g_state.enable_touch &&
+                          (!g_state.enable_watchface || g_state.gesture_mode_active);
+
+  if (should_subscribe && !s_touch_subscribed) {
+    #if ENABLE_VOLUME
+    touch_service_subscribe(touch_handler, NULL);
+    s_touch_subscribed = true;
+    #endif
+  } else if (!should_subscribe && s_touch_subscribed) {
+    touch_service_unsubscribe();
+    s_touch_subscribed = false;
+  }
+}
 
 #if ENABLE_VOLUME
 static AppTimer *s_vol_ignore_timer = NULL;
@@ -24,8 +52,6 @@ static int16_t s_touch_start_x = -1;
 static int16_t s_touch_start_y = -1;
 static bool s_touch_held = false;
 #endif
-
-static void extend_gesture_mode(void);
 
 static void btn_unlock_cb(void *data) {
   g_state.btns_locked = false;
@@ -87,45 +113,77 @@ void input_trigger_optimistic_playpause() {
   s_playpause_delay_timer = app_timer_register(100, send_playpause_cb, NULL);
 }
 
+static void check_cooldown_cb(void *data) {
+  s_check_cooldown = false;
+  s_check_cooldown_timer = NULL;
+}
+
+static void input_trigger_check(void) {
+  if (g_state.is_checking || s_check_cooldown) return;
+  s_check_cooldown = true;
+  if (s_check_cooldown_timer) app_timer_cancel(s_check_cooldown_timer);
+  s_check_cooldown_timer = app_timer_register(2000, check_cooldown_cb, NULL);
+  comm_check_connection();
+  input_extend_gesture_mode();
+}
+
 static void end_gesture_mode_cb(void *data) {
   s_gesture_mode_timer = NULL;
 
-  if (ui_is_marquee_running() || g_state.mode == MODE_ZONE || g_state.is_flashing_vol) {
+  if (g_state.mode == MODE_ZONE || g_state.is_flashing_vol) {
     input_extend_gesture_mode();
     return;
   }
 
   g_state.gesture_mode_active = false;
+  input_update_touch_subscription();
   ui_stop_marquee();
   ui_apply_layout();
   ui_update();
 
-  comm_send_command("idle_true");
+  if (g_state.mode != MODE_ERROR) {
+    comm_send_command("idle_true");
+  }
 
   if (g_state.scroll_mode == 1) ui_start_marquee();
 }
 
 void input_extend_gesture_mode(void) {
+  uint32_t timeout_ms = g_state.timeout_app_min > 0 ? (g_state.timeout_app_min * 1000) : 0;
+
+  // If the timeout is set to Infinite, ensure no timer runs so it stays open
+  if (timeout_ms == 0) {
+    if (s_gesture_mode_timer) {
+      app_timer_cancel(s_gesture_mode_timer);
+      s_gesture_mode_timer = NULL;
+    }
+    return;
+  }
+
   if (s_gesture_mode_timer) {
-    app_timer_reschedule(s_gesture_mode_timer, GESTURE_MODE_TIMEOUT_MS);
+    app_timer_reschedule(s_gesture_mode_timer, timeout_ms);
   } else {
-    s_gesture_mode_timer = app_timer_register(GESTURE_MODE_TIMEOUT_MS, end_gesture_mode_cb, NULL);
+    s_gesture_mode_timer = app_timer_register(timeout_ms, end_gesture_mode_cb, NULL);
   }
 }
 
 void input_enter_gesture_mode(void) {
   if (!g_state.gesture_mode_active) {
+    light_enable_interaction();
     g_state.gesture_mode_active = true;
 
     if (g_state.enable_flick_vibes) {
       vibes_short_pulse();
     }
 
+    input_update_touch_subscription();
     ui_stop_marquee();
     ui_apply_layout();
     ui_update();
 
-    comm_send_command("idle_false");
+    if (g_state.mode != MODE_ERROR) {
+      comm_send_command("idle_false");
+    }
 
     if (g_state.scroll_mode == 1) ui_start_marquee();
   }
@@ -138,11 +196,14 @@ void input_exit_gesture_mode(void) {
     s_gesture_mode_timer = NULL;
   }
   g_state.gesture_mode_active = false;
+  input_update_touch_subscription();
   ui_stop_marquee();
   ui_apply_layout();
   ui_update();
 
-  comm_send_command("idle_true");
+  if (g_state.mode != MODE_ERROR) {
+    comm_send_command("idle_true");
+  }
 
   if (g_state.scroll_mode == 1) ui_start_marquee();
 }
@@ -151,7 +212,6 @@ static void back_click_handler(ClickRecognizerRef recognizer, void *context) {
   app_mark_user_interaction();
 
   #if ENABLE_VOLUME
-  // Dismiss the volume overlay if it's currently active
   if (g_state.is_flashing_vol) {
     ui_cancel_vol_flash();
     ui_update();
@@ -173,6 +233,9 @@ static void up_click_handler(ClickRecognizerRef recognizer, void *context) {
 
   if (g_state.enable_watchface && !g_state.gesture_mode_active) {
     input_enter_gesture_mode();
+    if (g_state.mode == MODE_ERROR) {
+      input_trigger_check();
+    }
     return;
   }
 
@@ -181,7 +244,10 @@ static void up_click_handler(ClickRecognizerRef recognizer, void *context) {
   if (g_state.mode == MODE_TRACK) {
     #if ENABLE_VOLUME
     if (!g_state.is_fixed) {
-      if (g_state.volume != -1) { g_state.volume += 2; if (g_state.volume > 100) g_state.volume = 100; }
+      if (g_state.volume != -1) {
+        g_state.volume += VOLUME_STEP;
+        if (g_state.volume > g_state.volume_max) g_state.volume = g_state.volume_max;
+      }
       comm_send_command("vol_up");
       input_lock_volume_updates();
       ui_flash_volume(2000);
@@ -203,6 +269,9 @@ static void down_click_handler(ClickRecognizerRef recognizer, void *context) {
 
   if (g_state.enable_watchface && !g_state.gesture_mode_active) {
     input_enter_gesture_mode();
+    if (g_state.mode == MODE_ERROR) {
+      input_trigger_check();
+    }
     return;
   }
 
@@ -211,7 +280,10 @@ static void down_click_handler(ClickRecognizerRef recognizer, void *context) {
   if (g_state.mode == MODE_TRACK) {
     #if ENABLE_VOLUME
     if (!g_state.is_fixed) {
-      if (g_state.volume != -1) { g_state.volume -= 2; if (g_state.volume < 0) g_state.volume = 0; }
+      if (g_state.volume != -1) {
+        g_state.volume -= VOLUME_STEP;
+        if (g_state.volume < 0) g_state.volume = 0;
+      }
       comm_send_command("vol_down");
       input_lock_volume_updates();
       ui_flash_volume(2000);
@@ -233,12 +305,14 @@ static void select_click_handler(ClickRecognizerRef recognizer, void *context) {
 
   if (g_state.enable_watchface && !g_state.gesture_mode_active) {
     input_enter_gesture_mode();
+    if (g_state.mode == MODE_ERROR) {
+      input_trigger_check();
+    }
     return;
   }
 
   if (g_state.mode == MODE_ERROR) {
-    ui_show_temporary_message("Retrying...", "Please wait...");
-    comm_send_command("retry_connection");
+    input_trigger_check();
     return;
   }
 
@@ -324,23 +398,23 @@ static void touch_handler(const TouchEvent *event, void *context) {
 
   if (g_state.gesture_mode_active) input_extend_gesture_mode();
 
-  if (g_state.mode == MODE_ERROR || g_state.btns_locked || !g_state.enable_touch || !g_state.app_in_focus) return;
+  if (g_state.mode == MODE_ERROR) {
+    if (g_state.gesture_mode_active) {
+      input_trigger_check();
+    }
+    return;
+  }
+
+  if (g_state.btns_locked || !g_state.enable_touch || !g_state.app_in_focus) return;
 
   if (event->type == TouchEvent_Touchdown) {
-
-    // Check if the user tapped the upper-left "back" area
+    light_enable_interaction();
     if (g_state.gesture_mode_active && event->x < 50 && event->y < 50) {
-
-      // If the volume text is visible, dismiss it first
-      #if ENABLE_VOLUME
       if (g_state.is_flashing_vol) {
         ui_cancel_vol_flash();
         ui_update();
         return;
       }
-      #endif
-
-      // Otherwise, naturally exit gesture mode
       input_exit_gesture_mode();
       return;
     }
@@ -352,7 +426,7 @@ static void touch_handler(const TouchEvent *event, void *context) {
     s_volume_mode_ready = false;
     s_volume_mode_active = false;
 
-    ui_cancel_vol_flash();
+    ui_pause_vol_flash_timer();
 
     if (s_touch_hold_timer) app_timer_cancel(s_touch_hold_timer);
     s_touch_hold_timer = app_timer_register(600, touch_hold_cb, NULL);
@@ -378,11 +452,17 @@ static void touch_handler(const TouchEvent *event, void *context) {
       if (step_dy <= -10 || step_dy >= 10) {
         if (!g_state.is_fixed) {
           if (step_dy <= -10) {
-            if (g_state.volume != -1) { g_state.volume += 2; if (g_state.volume > 100) g_state.volume = 100; }
+            if (g_state.volume != -1) {
+              g_state.volume += VOLUME_STEP;
+              if (g_state.volume > g_state.volume_max) g_state.volume = g_state.volume_max;
+            }
             comm_send_command("vol_up");
             input_lock_volume_updates();
           } else {
-            if (g_state.volume != -1) { g_state.volume -= 2; if (g_state.volume < 0) g_state.volume = 0; }
+            if (g_state.volume != -1) {
+              g_state.volume -= VOLUME_STEP;
+              if (g_state.volume < 0) g_state.volume = 0;
+            }
             comm_send_command("vol_down");
             input_lock_volume_updates();
           }
@@ -438,16 +518,27 @@ static void touch_handler(const TouchEvent *event, void *context) {
         if (!g_state.is_fixed && abs_dy > 20 && abs_dy > abs_dx) {
           vibes_short_pulse();
           if (delta_y < 0) {
-            if (g_state.volume != -1) { g_state.volume += 2; if (g_state.volume > 100) g_state.volume = 100; }
+            if (g_state.volume != -1) {
+              g_state.volume += VOLUME_STEP;
+              if (g_state.volume > g_state.volume_max) g_state.volume = g_state.volume_max;
+            }
             comm_send_command("vol_up");
             input_lock_volume_updates();
           } else {
-            if (g_state.volume != -1) { g_state.volume -= 2; if (g_state.volume < 0) g_state.volume = 0; }
+            if (g_state.volume != -1) {
+              g_state.volume -= VOLUME_STEP;
+              if (g_state.volume < 0) g_state.volume = 0;
+            }
             comm_send_command("vol_down");
             input_lock_volume_updates();
           }
+          ui_flash_volume(3000);
+        } else if (abs_dx < 10 && abs_dy < 10) {
+          ui_cancel_vol_flash();
+          ui_update();
+        } else {
+          ui_flash_volume(3000);
         }
-        ui_flash_volume(3000);
       }
       else if (abs_dx > 30 && abs_dx > abs_dy) {
         if (g_state.mode == MODE_TRACK) {
@@ -494,10 +585,33 @@ void accel_tap_handler(AccelAxisType axis, int32_t direction) {
       }
 
       input_enter_gesture_mode();
+      if (g_state.mode == MODE_ERROR) {
+        input_trigger_check();
+      }
       return;
     }
 
-    if (g_state.mode == MODE_ERROR || g_state.btns_locked || !g_state.app_in_focus) return;
+    if (g_state.enable_watchface && g_state.gesture_mode_active) {
+      if (g_state.mode == MODE_ERROR) {
+        input_trigger_check();
+      } else {
+        if (g_state.enable_flick_vibes) {
+          vibes_double_pulse();
+        }
+        ui_cancel_vol_flash();
+        input_exit_gesture_mode();
+      }
+      return;
+    }
+
+    if (g_state.mode == MODE_ERROR) {
+      if (g_state.gesture_mode_active) {
+        input_trigger_check();
+      }
+      return;
+    }
+
+    if (g_state.btns_locked || !g_state.app_in_focus) return;
 
     if (g_state.enable_accel_playpause && !touch_service_is_enabled()) {
       if (g_state.mode == MODE_TRACK) input_trigger_optimistic_playpause();
@@ -508,16 +622,14 @@ void accel_tap_handler(AccelAxisType axis, int32_t direction) {
 
 void input_init(Window *window) {
   window_set_click_config_provider(window, click_config_provider);
-
-  if (touch_service_is_enabled()) {
-    #if ENABLE_VOLUME
-    touch_service_subscribe(touch_handler, NULL);
-    #endif
-  }
+  input_update_touch_subscription();
 }
 
 void input_deinit(void) {
-  if (touch_service_is_enabled()) touch_service_unsubscribe();
+  if (s_touch_subscribed && touch_service_is_enabled()) {
+    touch_service_unsubscribe();
+  }
+  s_touch_subscribed = false;
 
   if (s_playpause_delay_timer) app_timer_cancel(s_playpause_delay_timer);
   if (s_btn_lock_timer) app_timer_cancel(s_btn_lock_timer);
@@ -526,6 +638,7 @@ void input_deinit(void) {
   if (s_vol_ready_timer) app_timer_cancel(s_vol_ready_timer);
   if (s_zone_revert_timer) app_timer_cancel(s_zone_revert_timer);
   if (s_play_ignore_timer) app_timer_cancel(s_play_ignore_timer);
+  if (s_check_cooldown_timer) app_timer_cancel(s_check_cooldown_timer);
   #if ENABLE_VOLUME
   if (s_vol_ignore_timer) app_timer_cancel(s_vol_ignore_timer);
   #endif

@@ -7,7 +7,7 @@
 #include <pebble.h>
 
 #define ENABLE_VOLUME 1
-#define GESTURE_MODE_TIMEOUT_MS 5000
+#define VOLUME_STEP 1
 
 // AppMessage Keys
 #define KEY_COMMAND 0
@@ -31,6 +31,7 @@
 #define KEY_TIMEOUT_TO_APP_WF 18
 #define KEY_SUPPRESS_GESTURE_QUIET 19
 #define KEY_ENABLE_FLICK_VIBES 20
+#define KEY_VOLUME_MAX 21
 
 // Persistence Keys
 #define PERSIST_KEY_FONT 0
@@ -52,8 +53,17 @@ typedef enum {
   MODE_ERROR
 } AppMode;
 
+typedef enum {
+  ERROR_KIND_NONE = 0,
+  ERROR_KIND_BRIDGE,
+  ERROR_KIND_PHONE
+} ErrorKind;
+
 typedef struct {
   AppMode mode;
+  ErrorKind error_kind;
+  bool is_checking;
+
   int font_size;
   int scroll_mode;
   int timeout_app_min;
@@ -74,6 +84,7 @@ typedef struct {
   bool app_in_focus;
   bool is_configuring;
   int volume;
+  int volume_max;
 
   char track_buf[128];
   char artist_buf[128];
@@ -107,6 +118,7 @@ void ui_start_marquee(void);
 void ui_stop_marquee(void);
 bool ui_is_marquee_running(void);
 void ui_flash_volume(int ms);
+void ui_pause_vol_flash_timer(void);
 void ui_cancel_vol_flash(void);
 void ui_show_temporary_message(const char *track, const char *artist);
 void ui_tick_handler(struct tm *tick_time);
@@ -115,10 +127,12 @@ void ui_tick_handler(struct tm *tick_time);
 void comm_init(void);
 void comm_deinit(void);
 void comm_send_command(const char *cmd);
+void comm_check_connection(void);
 
 // --- Input & Gesture Engine (input.c) ---
 void input_init(Window *window);
 void input_deinit(void);
+void input_update_touch_subscription(void);
 void input_enter_gesture_mode(void);
 void input_extend_gesture_mode(void);
 void input_exit_gesture_mode(void);
