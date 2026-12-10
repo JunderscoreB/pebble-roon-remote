@@ -106,6 +106,7 @@ static void init(void) {
   g_state.timeout_to_app_wf = true;
   g_state.suppress_gesture_quiet = false;
   g_state.enable_flick_vibes = true;
+  g_state.flick_wake_mode = 0;
   g_state.app_in_focus = true;
   g_state.volume = -1;
   g_state.volume_max = 100;
@@ -122,6 +123,7 @@ static void init(void) {
   if (persist_exists(PERSIST_KEY_TIMEOUT_DEST)) g_state.timeout_to_app_wf = persist_read_bool(PERSIST_KEY_TIMEOUT_DEST);
   if (persist_exists(PERSIST_KEY_SUPPRESS_GESTURE_QT)) g_state.suppress_gesture_quiet = persist_read_bool(PERSIST_KEY_SUPPRESS_GESTURE_QT);
   if (persist_exists(PERSIST_KEY_FLICK_VIBES)) g_state.enable_flick_vibes = persist_read_bool(PERSIST_KEY_FLICK_VIBES);
+  if (persist_exists(PERSIST_KEY_FLICK_WAKE_MODE)) g_state.flick_wake_mode = persist_read_int(PERSIST_KEY_FLICK_WAKE_MODE);
 
   g_state.window = window_create();
   window_set_window_handlers(g_state.window, (WindowHandlers) { .load = ui_window_load, .unload = ui_window_unload });

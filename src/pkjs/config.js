@@ -69,6 +69,17 @@ module.exports = [
     },
     {
       "type": "select",
+      "messageKey": "flick_wake_mode",
+      "defaultValue": "0",
+      "label": "Wrist Flick Wake",
+      "description": "Smart verifies the watch is held face-up; Double Flick requires two quick flicks to prevent accidental wakes.",
+      "options": [
+        { "label": "Single Flick (Smart)", "value": "0" },
+        { "label": "Double Flick", "value": "1" }
+      ]
+    },
+    {
+      "type": "select",
       "messageKey": "timeout_app",
       "defaultValue": "0",
       "label": "App Inactivity Timeout",

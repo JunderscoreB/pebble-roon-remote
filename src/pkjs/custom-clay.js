@@ -28,16 +28,19 @@ module.exports = function(minified) {
         var suppressQuiet = clayConfig.getItemByMessageKey('suppress_gesture_quiet');
         var timeoutWf = clayConfig.getItemByMessageKey('timeout_to_app_wf');
         var respectQuiet = clayConfig.getItemByMessageKey('respect_quiet_time');
+        var flickWakeMode = clayConfig.getItemByMessageKey('flick_wake_mode');
 
         if (wfToggle && suppressQuiet && timeoutWf && respectQuiet) {
             if (wfToggle.get()) {
                 suppressQuiet.show();
                 timeoutWf.show();
                 respectQuiet.show();
+                if (flickWakeMode) flickWakeMode.show();
             } else {
                 suppressQuiet.hide();
                 timeoutWf.hide();
                 respectQuiet.hide();
+                if (flickWakeMode) flickWakeMode.hide();
             }
         }
     }

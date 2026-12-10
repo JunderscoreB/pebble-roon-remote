@@ -7,6 +7,14 @@
 #include <stdlib.h>
 #include "app_state.h"
 
+// Wrist-flick wake verification & exit re-arm tuning
+#define FLICK_POSTURE_PEEK1_MS 220
+#define FLICK_POSTURE_PEEK2_DELAY_MS 140
+#define FLICK_DOUBLE_MIN_MS 180
+#define FLICK_DOUBLE_WINDOW_MS 1500
+#define WAKE_COOLDOWN_AUTO_MS 1000
+#define WAKE_COOLDOWN_DELIBERATE_MS 30
+
 static AppTimer *s_playpause_delay_timer = NULL;
 static AppTimer *s_zone_revert_timer = NULL;
 static AppTimer *s_btn_lock_timer = NULL;
@@ -15,9 +23,17 @@ static AppTimer *s_touch_hold_timer = NULL;
 static AppTimer *s_vol_ready_timer = NULL;
 static AppTimer *s_play_ignore_timer = NULL;
 static AppTimer *s_check_cooldown_timer = NULL;
+static AppTimer *s_wake_cooldown_timer = NULL;
+static AppTimer *s_double_flick_timer = NULL;
+static AppTimer *s_posture_peek1_timer = NULL;
+static AppTimer *s_posture_peek2_timer = NULL;
 
 static bool s_check_cooldown = false;
 static bool s_touch_subscribed = false;
+static bool s_wake_cooldown = false;
+static bool s_pending_double_flick = false;
+static uint64_t s_first_flick_ms = 0;
+static AccelData s_posture_peek1;
 
 #if ENABLE_VOLUME
 static void touch_handler(const TouchEvent *event, void *context);
@@ -127,14 +143,110 @@ static void input_trigger_check(void) {
   input_extend_gesture_mode();
 }
 
-static void end_gesture_mode_cb(void *data) {
-  s_gesture_mode_timer = NULL;
+static void cancel_pending_flick_checks(void) {
+  s_pending_double_flick = false;
+  if (s_double_flick_timer) { app_timer_cancel(s_double_flick_timer); s_double_flick_timer = NULL; }
+  if (s_posture_peek1_timer) { app_timer_cancel(s_posture_peek1_timer); s_posture_peek1_timer = NULL; }
+  if (s_posture_peek2_timer) { app_timer_cancel(s_posture_peek2_timer); s_posture_peek2_timer = NULL; }
+}
 
-  if (g_state.mode == MODE_ZONE || g_state.is_flashing_vol) {
-    input_extend_gesture_mode();
+static void wake_cooldown_cb(void *data) {
+  s_wake_cooldown = false;
+  s_wake_cooldown_timer = NULL;
+}
+
+static void start_wake_cooldown(uint32_t ms) {
+  s_wake_cooldown = true;
+  if (s_wake_cooldown_timer) app_timer_cancel(s_wake_cooldown_timer);
+  s_wake_cooldown_timer = app_timer_register(ms, wake_cooldown_cb, NULL);
+}
+
+static uint64_t now_epoch_ms(void) {
+  time_t sec = 0;
+  uint16_t ms = 0;
+  time_ms(&sec, &ms);
+  return ((uint64_t)sec * 1000ULL) + (uint64_t)ms;
+}
+
+static void complete_flick_wake(void) {
+  app_mark_user_interaction();
+  input_enter_gesture_mode();
+  if (g_state.mode == MODE_ERROR) {
+    input_trigger_check();
+  }
+}
+
+static void posture_peek2_cb(void *data) {
+  s_posture_peek2_timer = NULL;
+  if (!g_state.app_in_focus || !g_state.enable_watchface || g_state.gesture_mode_active || s_wake_cooldown) return;
+
+  bool is_quiet_time = false;
+  #if !defined(PBL_BW)
+  is_quiet_time = quiet_time_is_active();
+  #endif
+  if (g_state.suppress_gesture_quiet && is_quiet_time) return;
+
+  AccelData peek2;
+  if (accel_service_peek(&peek2) != 0) {
+    complete_flick_wake();
     return;
   }
 
+  // Face-up viewing cone (~57 deg from horizontal); rejects angled/vertical/face-down motion.
+  bool face_up = (peek2.z <= -550);
+  int16_t dx = abs(peek2.x - s_posture_peek1.x);
+  int16_t dy = abs(peek2.y - s_posture_peek1.y);
+  int16_t dz = abs(peek2.z - s_posture_peek1.z);
+  // Rotation-invariant L2^2 magnitude (~0.75g..1.30g) to reject ongoing scrubbing/impacts.
+  int32_t mag_sq = (int32_t)peek2.x * peek2.x + (int32_t)peek2.y * peek2.y + (int32_t)peek2.z * peek2.z;
+  bool settled = (dx < 300 && dy < 350 && dz < 250 && mag_sq >= 562500 && mag_sq <= 1690000);
+
+  APP_LOG(APP_LOG_LEVEL_DEBUG, "Flick peek2: p1=(%d,%d,%d) p2=(%d,%d,%d) face=%d settled=%d",
+          s_posture_peek1.x, s_posture_peek1.y, s_posture_peek1.z,
+          peek2.x, peek2.y, peek2.z, face_up, settled);
+
+  if (face_up && settled) {
+    complete_flick_wake();
+  }
+}
+
+static void posture_peek1_cb(void *data) {
+  s_posture_peek1_timer = NULL;
+  if (!g_state.app_in_focus || !g_state.enable_watchface || g_state.gesture_mode_active || s_wake_cooldown) return;
+
+  if (accel_service_peek(&s_posture_peek1) != 0) {
+    complete_flick_wake();
+    return;
+  }
+
+  // Bail early if watch is not yet tilted generally face-up (~70 deg cone) at +220ms.
+  if (s_posture_peek1.z > -350) {
+    APP_LOG(APP_LOG_LEVEL_DEBUG, "Flick peek1 angle reject: (%d,%d,%d)",
+            s_posture_peek1.x, s_posture_peek1.y, s_posture_peek1.z);
+    return;
+  }
+
+  if (s_posture_peek2_timer) app_timer_cancel(s_posture_peek2_timer);
+  s_posture_peek2_timer = app_timer_register(FLICK_POSTURE_PEEK2_DELAY_MS, posture_peek2_cb, NULL);
+}
+
+static void schedule_posture_wake_check(void) {
+  if (s_posture_peek1_timer) app_timer_cancel(s_posture_peek1_timer);
+  if (s_posture_peek2_timer) { app_timer_cancel(s_posture_peek2_timer); s_posture_peek2_timer = NULL; }
+  s_posture_peek1_timer = app_timer_register(FLICK_POSTURE_PEEK1_MS, posture_peek1_cb, NULL);
+}
+
+static void double_flick_timeout_cb(void *data) {
+  s_double_flick_timer = NULL;
+  s_pending_double_flick = false;
+}
+
+static void exit_gesture_mode_internal(uint32_t cooldown_ms) {
+  cancel_pending_flick_checks();
+  if (s_gesture_mode_timer) {
+    app_timer_cancel(s_gesture_mode_timer);
+    s_gesture_mode_timer = NULL;
+  }
   g_state.gesture_mode_active = false;
   input_update_touch_subscription();
   ui_stop_marquee();
@@ -146,6 +258,21 @@ static void end_gesture_mode_cb(void *data) {
   }
 
   if (g_state.scroll_mode == 1) ui_start_marquee();
+
+  if (cooldown_ms > 0) {
+    start_wake_cooldown(cooldown_ms);
+  }
+}
+
+static void end_gesture_mode_cb(void *data) {
+  s_gesture_mode_timer = NULL;
+
+  if (g_state.mode == MODE_ZONE || g_state.is_flashing_vol) {
+    input_extend_gesture_mode();
+    return;
+  }
+
+  exit_gesture_mode_internal(WAKE_COOLDOWN_AUTO_MS);
 }
 
 void input_extend_gesture_mode(void) {
@@ -168,6 +295,8 @@ void input_extend_gesture_mode(void) {
 }
 
 void input_enter_gesture_mode(void) {
+  cancel_pending_flick_checks();
+
   if (!g_state.gesture_mode_active) {
     light_enable_interaction();
     g_state.gesture_mode_active = true;
@@ -191,21 +320,11 @@ void input_enter_gesture_mode(void) {
 }
 
 void input_exit_gesture_mode(void) {
-  if (s_gesture_mode_timer) {
-    app_timer_cancel(s_gesture_mode_timer);
-    s_gesture_mode_timer = NULL;
-  }
-  g_state.gesture_mode_active = false;
-  input_update_touch_subscription();
-  ui_stop_marquee();
-  ui_apply_layout();
-  ui_update();
+  exit_gesture_mode_internal(WAKE_COOLDOWN_AUTO_MS);
+}
 
-  if (g_state.mode != MODE_ERROR) {
-    comm_send_command("idle_true");
-  }
-
-  if (g_state.scroll_mode == 1) ui_start_marquee();
+void input_exit_gesture_mode_deliberate(void) {
+  exit_gesture_mode_internal(WAKE_COOLDOWN_DELIBERATE_MS);
 }
 
 static void back_click_handler(ClickRecognizerRef recognizer, void *context) {
@@ -223,6 +342,8 @@ static void back_click_handler(ClickRecognizerRef recognizer, void *context) {
     input_cancel_zone_timer();
     g_state.mode = MODE_TRACK;
     ui_update();
+  } else if (g_state.enable_watchface && g_state.gesture_mode_active) {
+    input_exit_gesture_mode_deliberate();
   } else {
     window_stack_pop(true);
   }
@@ -399,8 +520,13 @@ static void touch_handler(const TouchEvent *event, void *context) {
   if (g_state.gesture_mode_active) input_extend_gesture_mode();
 
   if (g_state.mode == MODE_ERROR) {
-    if (g_state.gesture_mode_active) {
-      input_trigger_check();
+    if (g_state.gesture_mode_active && event->type == TouchEvent_Touchdown) {
+      light_enable_interaction();
+      if (event->x < 50 && event->y < 50) {
+        input_exit_gesture_mode_deliberate();
+      } else {
+        input_trigger_check();
+      }
     }
     return;
   }
@@ -415,7 +541,7 @@ static void touch_handler(const TouchEvent *event, void *context) {
         ui_update();
         return;
       }
-      input_exit_gesture_mode();
+      input_exit_gesture_mode_deliberate();
       return;
     }
 
@@ -570,39 +696,60 @@ static void touch_handler(const TouchEvent *event, void *context) {
 #endif
 
 void accel_tap_handler(AccelAxisType axis, int32_t direction) {
-  app_mark_user_interaction();
+  APP_LOG(APP_LOG_LEVEL_DEBUG, "Tap: axis=%d dir=%ld mode=%d active=%d",
+          (int)axis, (long)direction, g_state.flick_wake_mode, g_state.gesture_mode_active);
+
+  if (g_state.enable_watchface && !g_state.gesture_mode_active) {
+    if (!g_state.app_in_focus || s_wake_cooldown) return;
+
+    bool is_quiet_time = false;
+    #if !defined(PBL_BW)
+    is_quiet_time = quiet_time_is_active();
+    #endif
+
+    if (g_state.suppress_gesture_quiet && is_quiet_time) {
+      return;
+    }
+
+    if (g_state.flick_wake_mode == 1) {
+      uint64_t now = now_epoch_ms();
+      if (s_pending_double_flick) {
+        if ((now - s_first_flick_ms) >= FLICK_DOUBLE_MIN_MS) {
+          s_pending_double_flick = false;
+          if (s_double_flick_timer) {
+            app_timer_cancel(s_double_flick_timer);
+            s_double_flick_timer = NULL;
+          }
+          complete_flick_wake();
+        }
+      } else {
+        s_pending_double_flick = true;
+        s_first_flick_ms = now;
+        if (s_double_flick_timer) app_timer_cancel(s_double_flick_timer);
+        s_double_flick_timer = app_timer_register(FLICK_DOUBLE_WINDOW_MS, double_flick_timeout_cb, NULL);
+      }
+    } else {
+      schedule_posture_wake_check();
+    }
+    return;
+  }
+
+  if (g_state.enable_watchface && g_state.gesture_mode_active) {
+    app_mark_user_interaction();
+    if (g_state.mode == MODE_ERROR) {
+      input_trigger_check();
+    } else {
+      if (g_state.enable_flick_vibes) {
+        vibes_double_pulse();
+      }
+      ui_cancel_vol_flash();
+      input_exit_gesture_mode();
+    }
+    return;
+  }
 
   if (axis == ACCEL_AXIS_Z) {
-    if (g_state.enable_watchface && !g_state.gesture_mode_active) {
-
-      bool is_quiet_time = false;
-      #if !defined(PBL_BW)
-      is_quiet_time = quiet_time_is_active();
-      #endif
-
-      if (g_state.suppress_gesture_quiet && is_quiet_time) {
-        return;
-      }
-
-      input_enter_gesture_mode();
-      if (g_state.mode == MODE_ERROR) {
-        input_trigger_check();
-      }
-      return;
-    }
-
-    if (g_state.enable_watchface && g_state.gesture_mode_active) {
-      if (g_state.mode == MODE_ERROR) {
-        input_trigger_check();
-      } else {
-        if (g_state.enable_flick_vibes) {
-          vibes_double_pulse();
-        }
-        ui_cancel_vol_flash();
-        input_exit_gesture_mode();
-      }
-      return;
-    }
+    app_mark_user_interaction();
 
     if (g_state.mode == MODE_ERROR) {
       if (g_state.gesture_mode_active) {
@@ -630,6 +777,8 @@ void input_deinit(void) {
     touch_service_unsubscribe();
   }
   s_touch_subscribed = false;
+  cancel_pending_flick_checks();
+  if (s_wake_cooldown_timer) { app_timer_cancel(s_wake_cooldown_timer); s_wake_cooldown_timer = NULL; }
 
   if (s_playpause_delay_timer) app_timer_cancel(s_playpause_delay_timer);
   if (s_btn_lock_timer) app_timer_cancel(s_btn_lock_timer);

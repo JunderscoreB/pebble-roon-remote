@@ -110,12 +110,12 @@ void ui_apply_layout(void) {
   int16_t offset_x = (bounds.size.w - max_width) / 2;
 
   if (!g_state.enable_watchface) {
-    layer_set_frame(bitmap_layer_get_layer(s_logo_layer), GRect(0, NATIVE_Y(5, 12, bounds.size.h), bounds.size.w, NATIVE_H(35, 35, bounds.size.h)));
+    layer_set_frame(bitmap_layer_get_layer(s_logo_layer), GRect(0, NATIVE_Y(5, 12, bounds.size.h), bounds.size.w, NATIVE_H(20, 20, bounds.size.h)));
     layer_set_frame(s_status_layer, GRect(0, NATIVE_Y(68, 72, bounds.size.h), bounds.size.w, NATIVE_H(32, 32, bounds.size.h)));
     layer_set_frame(s_zone_layer, GRect(0, bounds.size.h - NATIVE_H(26, 32, bounds.size.h), bounds.size.w, NATIVE_H(26, 26, bounds.size.h)));
 
-    int16_t track_y = NATIVE_Y(24, 28, bounds.size.h);
-    int16_t track_h = NATIVE_H(52, 52, bounds.size.h);
+    int16_t track_y = NATIVE_Y(30, 36, bounds.size.h);
+    int16_t track_h = NATIVE_H(42, 40, bounds.size.h);
     int16_t artist_y = NATIVE_Y(102, 106, bounds.size.h);
     int16_t artist_h = (g_state.scroll_mode == 2) ? (bounds.size.h - artist_y) : NATIVE_H(44, 44, bounds.size.h);
 
@@ -414,9 +414,30 @@ void ui_update() {
 
   if (g_state.mode == MODE_ERROR) {
     if (g_state.enable_watchface && is_error_resting) {
-      // UI concealed
+      ui_stop_marquee();
+      layer_set_hidden(text_layer_get_layer(s_track_layer), true);
+      layer_set_hidden(text_layer_get_layer(s_artist_layer), true);
+      layer_set_hidden(s_zone_layer, true);
+      if (s_status_layer) layer_set_hidden(s_status_layer, true);
+      if (s_logo_layer) layer_set_hidden(bitmap_layer_get_layer(s_logo_layer), false);
+      if (s_back_layer) layer_set_hidden(text_layer_get_layer(s_back_layer), true);
+
+      watchface_set_playback_state(false, false);
+      watchface_show_centered();
+      watchface_set_date_visibility(true);
     } else {
       ui_stop_marquee();
+      watchface_set_playback_state(false, false);
+      if (g_state.enable_watchface) {
+        watchface_hide();
+      }
+      layer_set_hidden(text_layer_get_layer(s_track_layer), false);
+      layer_set_hidden(text_layer_get_layer(s_artist_layer), false);
+      layer_set_hidden(s_zone_layer, false);
+      if (s_back_layer) {
+        layer_set_hidden(text_layer_get_layer(s_back_layer), !(g_state.enable_watchface && g_state.gesture_mode_active));
+      }
+
       const char *retry_text = g_state.enable_watchface ? "Flick to retry" : "Press SELECT to retry";
 
       if (g_state.error_kind == ERROR_KIND_PHONE) {
@@ -447,11 +468,11 @@ void ui_update() {
     safe_set_text(s_artist_layer, g_state.artist_buf);
   }
 
-  bool no_music = (g_state.track_buf[0] == '\0' || strcmp(g_state.track_buf, "Waiting for Roon...") == 0 || strcmp(g_state.track_buf, "No Core") == 0);
+  bool no_music = (g_state.track_buf[0] == '\0' ||
+                   strcmp(g_state.track_buf, "Loading...") == 0 ||
+                   strcmp(g_state.track_buf, "Waiting for Roon...") == 0 ||
+                   strcmp(g_state.track_buf, "No Core") == 0);
   bool is_idle_wf = (g_state.enable_watchface && !g_state.gesture_mode_active);
-
-  // Send watchface state to draw the inline play/pause icon when appropriate
-  watchface_set_playback_state(is_idle_wf && !no_music && !is_error_resting, g_state.is_playing);
 
   if (g_state.enable_watchface) {
     #if !defined(PBL_BW)
@@ -469,9 +490,11 @@ void ui_update() {
 
       if (s_logo_layer) layer_set_hidden(bitmap_layer_get_layer(s_logo_layer), false);
 
+      watchface_set_playback_state(false, false);
       watchface_show_centered();
       watchface_set_date_visibility(true);
     } else {
+      watchface_set_playback_state(is_idle_wf && !no_music && !is_error_resting, g_state.is_playing);
       layer_set_hidden(text_layer_get_layer(s_track_layer), false);
       layer_set_hidden(text_layer_get_layer(s_artist_layer), false);
 

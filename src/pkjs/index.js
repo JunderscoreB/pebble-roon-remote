@@ -175,6 +175,7 @@ function getBasePayload() {
   var isSuppressWf = (rawSuppressWf === 'true' || rawSuppressWf === '1' || rawSuppressWf === true) ? 1 : 0;
   var rawFlickVibes = localStorage.getItem('enable_flick_vibes');
   var isFlickVibes = (rawFlickVibes === 'false' || rawFlickVibes === '0' || rawFlickVibes === false) ? 0 : 1;
+  var flickWakeMode = parseInt(localStorage.getItem('flick_wake_mode'), 10) || 0;
 
   var timeApp = parseInt(localStorage.getItem('timeout_app') || '0', 10);
   var timeDisc = parseInt(localStorage.getItem('timeout_disc') || '0', 10);
@@ -191,6 +192,7 @@ function getBasePayload() {
     'timeout_to_app_wf': isTimeoutWf,
     'suppress_gesture_quiet': isSuppressWf,
     'enable_flick_vibes': isFlickVibes,
+    'flick_wake_mode': flickWakeMode,
     'theme': isLightMode,
     'is_configuring': g_isConfiguring ? 1 : 0
   };
@@ -371,7 +373,7 @@ Pebble.addEventListener('webviewclosed', function(e) {
       return null;
     }
 
-    var keys = ['bridge_ip', 'bridge_port', 'bridge_https', 'font_size', 'scroll_text', 'timeout_app', 'timeout_disc', 'enable_touch', 'respect_quiet_time', 'enable_watchface', 'enable_accel_playpause', 'theme', 'timeout_to_app_wf', 'suppress_gesture_quiet', 'enable_flick_vibes'];
+    var keys = ['bridge_ip', 'bridge_port', 'bridge_https', 'font_size', 'scroll_text', 'timeout_app', 'timeout_disc', 'enable_touch', 'respect_quiet_time', 'enable_watchface', 'enable_accel_playpause', 'theme', 'timeout_to_app_wf', 'suppress_gesture_quiet', 'enable_flick_vibes', 'flick_wake_mode'];
     keys.forEach(function(k) {
       var val = extractVal(k);
       if (val !== null) localStorage.setItem(k, val);

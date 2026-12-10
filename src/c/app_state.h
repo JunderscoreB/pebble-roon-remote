@@ -32,6 +32,7 @@
 #define KEY_SUPPRESS_GESTURE_QUIET 19
 #define KEY_ENABLE_FLICK_VIBES 20
 #define KEY_VOLUME_MAX 21
+#define KEY_FLICK_WAKE_MODE 22
 
 // Persistence Keys
 #define PERSIST_KEY_FONT 0
@@ -46,6 +47,7 @@
 #define PERSIST_KEY_TIMEOUT_DEST 9
 #define PERSIST_KEY_SUPPRESS_GESTURE_QT 10
 #define PERSIST_KEY_FLICK_VIBES 11
+#define PERSIST_KEY_FLICK_WAKE_MODE 12
 
 typedef enum {
   MODE_TRACK,
@@ -76,6 +78,7 @@ typedef struct {
   bool timeout_to_app_wf;
   bool suppress_gesture_quiet;
   bool enable_flick_vibes;
+  int flick_wake_mode;
 
   bool gesture_mode_active;
   bool btns_locked;
@@ -136,3 +139,4 @@ void input_update_touch_subscription(void);
 void input_enter_gesture_mode(void);
 void input_extend_gesture_mode(void);
 void input_exit_gesture_mode(void);
+void input_exit_gesture_mode_deliberate(void);
