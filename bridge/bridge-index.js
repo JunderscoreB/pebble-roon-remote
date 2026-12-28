@@ -231,7 +231,7 @@ function pruneStaleDiscoveryConns() {
 var roon = new RoonApi({
     extension_id:        'com.junderscoreb.pebble.remote',
     display_name:        "Pebble Roon Remote",
-    display_version:     "2.0.0",
+    display_version:     "2.1.0",
     publisher:           "J_B",
     email:               "dev@example.com",
     log_level:           "none",
@@ -255,16 +255,21 @@ var roon = new RoonApi({
                     msg.zones_added.forEach(z => zones[z.zone_id] = z);
                 }
                 if (msg.zones_removed) {
-                    msg.zones_removed.forEach(z => delete zones[z.zone_id]);
+                    // node-roon-api-transport sends string zone IDs in zones_removed
+                    msg.zones_removed.forEach(z => {
+                        var zid = (typeof z === "string") ? z : (z && z.zone_id);
+                        if (zid) {
+                            delete zones[zid];
+                            if (current_zone_id === zid) {
+                                current_zone_id = null;
+                            }
+                        }
+                    });
                 }
                 if (msg.zones_changed) {
+                    // Roon sends full zone objects; replace to avoid keeping stale now_playing/outputs
                     msg.zones_changed.forEach(z => {
-                        if (zones[z.zone_id]) {
-                            // Deep merge partial updates to prevent destroying states and outputs
-                            for (var prop in z) {
-                                zones[z.zone_id][prop] = z[prop];
-                            }
-                        } else {
+                        if (z && z.zone_id) {
                             zones[z.zone_id] = z;
                         }
                     });
@@ -354,6 +359,11 @@ function getZone() {
     return zones[current_zone_id];
 }
 
+function getControllableOutputs(z) {
+    if (!z || !z.outputs || z.outputs.length === 0) return [];
+    return z.outputs.filter(o => o.volume && o.volume.type !== 'fixed');
+}
+
 function buildStatus() {
     var z = getZone();
     if (!z) return { zone: "Searching...", track: "No Core", artist: "Is the extension enabled?", is_playing: false };
@@ -369,13 +379,28 @@ function buildStatus() {
     var is_fixed = true;
 
     // Calculate group average for all non-fixed endpoints
-    if (z.outputs && z.outputs.length > 0) {
-        var valid_outputs = z.outputs.filter(o => o.volume && o.volume.type !== 'fixed');
-
-        if (valid_outputs.length > 0) {
-            is_fixed = false;
-            var total = valid_outputs.reduce((sum, o) => sum + (o.volume.value || 0), 0);
-            vol_val = Math.round(total / valid_outputs.length);
+    var valid_outputs = getControllableOutputs(z);
+    if (valid_outputs.length > 0) {
+        is_fixed = false;
+        var numeric_outputs = valid_outputs.filter(o => typeof o.volume.value === 'number');
+        if (numeric_outputs.length === 0) {
+            // Incremental-only group/output (no reported numeric value)
+            vol_val = -1;
+        } else {
+            var volumeTypes = new Set(numeric_outputs.map(o => o.volume.type || 'number'));
+            if (volumeTypes.size > 1) {
+                // Mixed scales (e.g., dB + number): normalize each endpoint to 0..100% before averaging
+                var pctTotal = numeric_outputs.reduce((sum, o) => {
+                    var min = (typeof o.volume.min === 'number') ? o.volume.min : 0;
+                    var max = (typeof o.volume.max === 'number') ? o.volume.max : 100;
+                    var pct = (max > min) ? ((o.volume.value - min) / (max - min)) * 100 : o.volume.value;
+                    return sum + Math.max(0, Math.min(100, pct));
+                }, 0);
+                vol_val = Math.round(pctTotal / numeric_outputs.length);
+            } else {
+                var total = numeric_outputs.reduce((sum, o) => sum + o.volume.value, 0);
+                vol_val = Math.round(total / numeric_outputs.length);
+            }
         }
     }
 
@@ -387,6 +412,29 @@ function buildStatus() {
         volume: vol_val,
         is_fixed_volume: is_fixed
     };
+}
+
+function adjustVolume(delta, res) {
+    var z = getZone();
+    if (core && z) {
+        var valid_outputs = getControllableOutputs(z);
+        if (valid_outputs.length === 0) {
+            return res.json(buildStatus());
+        }
+
+        var completed = 0;
+        valid_outputs.forEach(output => {
+            var how = (output.volume.type === 'incremental') ? "relative" : "relative_step";
+            core.services.RoonApiTransport.change_volume(output, how, delta, function(error) {
+                completed++;
+                if (completed === valid_outputs.length) {
+                    res.json(buildStatus());
+                }
+            });
+        });
+    } else {
+        res.json(buildStatus());
+    }
 }
 
 // ---------------------------------------------------------
@@ -402,7 +450,14 @@ app.get('/launch', (req, res) => {
 });
 
 app.get('/playpause', (req, res) => {
-    if (core && getZone()) core.services.RoonApiTransport.control(getZone(), "playpause");
+    var z = getZone();
+    if (core && z) core.services.RoonApiTransport.control(z, "playpause");
+    res.json(buildStatus());
+});
+
+app.get('/pause', (req, res) => {
+    var z = getZone();
+    if (core && z) core.services.RoonApiTransport.control(z, "pause");
     res.json(buildStatus());
 });
 
@@ -442,49 +497,11 @@ app.get('/previous', (req, res) => {
 });
 
 app.get('/vol_up', (req, res) => {
-    var z = getZone();
-    if (core && z && z.outputs && z.outputs.length > 0) {
-        var valid_outputs = z.outputs.filter(o => o.volume && o.volume.type !== 'fixed');
-
-        if (valid_outputs.length === 0) {
-            return res.json(buildStatus());
-        }
-
-        var completed = 0;
-        valid_outputs.forEach(output => {
-            core.services.RoonApiTransport.change_volume(output, "relative_step", 1, function(error) {
-                completed++;
-                if (completed === valid_outputs.length) {
-                    res.json(buildStatus());
-                }
-            });
-        });
-    } else {
-        res.json(buildStatus());
-    }
+    adjustVolume(1, res);
 });
 
 app.get('/vol_down', (req, res) => {
-    var z = getZone();
-    if (core && z && z.outputs && z.outputs.length > 0) {
-        var valid_outputs = z.outputs.filter(o => o.volume && o.volume.type !== 'fixed');
-
-        if (valid_outputs.length === 0) {
-            return res.json(buildStatus());
-        }
-
-        var completed = 0;
-        valid_outputs.forEach(output => {
-            core.services.RoonApiTransport.change_volume(output, "relative_step", -1, function(error) {
-                completed++;
-                if (completed === valid_outputs.length) {
-                    res.json(buildStatus());
-                }
-            });
-        });
-    } else {
-        res.json(buildStatus());
-    }
+    adjustVolume(-1, res);
 });
 
 app.get('/next_zone', (req, res) => {

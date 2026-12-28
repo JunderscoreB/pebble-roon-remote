@@ -250,16 +250,16 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
     if (strcmp(g_state.track_buf, t->value->cstring) != 0) {
       snprintf(g_state.track_buf, sizeof(g_state.track_buf), "%s", t->value->cstring);
       layout_dirty = true;
-      needs_update = true;
     }
+    needs_update = true;
   }
 
   if ((t = dict_find(iterator, KEY_ARTIST))) {
     if (strcmp(g_state.artist_buf, t->value->cstring) != 0) {
       snprintf(g_state.artist_buf, sizeof(g_state.artist_buf), "%s", t->value->cstring);
       layout_dirty = true;
-      needs_update = true;
     }
+    needs_update = true;
   }
 
   if ((t = dict_find(iterator, KEY_IS_PLAYING))) {

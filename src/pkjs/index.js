@@ -20,9 +20,12 @@ var g_lastData = {};
 var g_errorCount = 0;
 var g_isWatchIdle = false;
 
-// Volume Resync State
+// Volume Resync & Request Ordering State
 var g_volSyncTimer = null;
 var g_forceVolSync = false;
+var g_reqSeq = 0;
+var g_followUpTimer1 = null;
+var g_followUpTimer2 = null;
 
 function getBridgeUrl() {
   var rawHost = (localStorage.getItem('bridge_ip') || DEFAULT_IP).trim();
@@ -93,16 +96,35 @@ function pumpQueue() {
   );
 }
 
+function cancelFollowUpFetches() {
+  if (g_followUpTimer1) { clearTimeout(g_followUpTimer1); g_followUpTimer1 = null; }
+  if (g_followUpTimer2) { clearTimeout(g_followUpTimer2); g_followUpTimer2 = null; }
+}
+
 function sendBridgeCommand(command) {
+  cancelFollowUpFetches();
+  var seq = ++g_reqSeq;
   var req = new XMLHttpRequest();
   var url = getBridgeUrl() + command;
 
   req.open('GET', url, true);
   req.setRequestHeader("Cache-Control", "no-cache, no-store, must-revalidate");
   req.onload = function() {
+    if (seq !== g_reqSeq) return;
     if (req.status === 200) {
       sendToWatch(req.responseText);
-      if (command !== 'status' && command !== 'launch') setTimeout(fetchStatus, 350);
+      if (command !== 'status' && command !== 'launch') {
+        g_followUpTimer1 = setTimeout(function() {
+          g_followUpTimer1 = null;
+          fetchStatus(false);
+        }, 350);
+        if (command === 'next_zone' || command === 'prev_zone' || command === 'next' || command === 'previous' || command === 'playpause' || command === 'pause_all') {
+          g_followUpTimer2 = setTimeout(function() {
+            g_followUpTimer2 = null;
+            fetchStatus(false);
+          }, 1500);
+        }
+      }
     }
   };
   req.send(null);
@@ -134,12 +156,14 @@ function fetchStatus(isLaunch) {
     clearTimeout(g_pollTimer);
     g_pollTimer = null;
   }
+  var seq = ++g_reqSeq;
   var endpoint = (isLaunch === true) ? 'launch' : 'status';
   var req = new XMLHttpRequest();
   req.open('GET', getBridgeUrl() + endpoint, true);
   req.setRequestHeader("Cache-Control", "no-cache, no-store, must-revalidate");
 
   req.onload = function() {
+    if (seq !== g_reqSeq) return;
     if (req.status === 200) {
       sendToWatch(req.responseText);
     } else {
@@ -148,6 +172,7 @@ function fetchStatus(isLaunch) {
     scheduleNextFetch();
   };
   req.onerror = req.ontimeout = function() {
+    if (seq !== g_reqSeq) return;
     sendErrorToWatch();
     scheduleNextFetch();
   };
@@ -327,7 +352,10 @@ Pebble.addEventListener('appmessage', function(e) {
   }
   g_lastCommandTimes[command] = now;
 
-  if (command === "playpause") {
+  if (command === "pause_all") {
+    g_lastData = {};
+    sendBridgeCommand(command);
+  } else if (command === "playpause") {
     sendBridgeCommand(command);
   } else if ((command === "next" || command === "previous") && !g_isPlaying) {
     sendBridgeCommand(command);

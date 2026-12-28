@@ -378,6 +378,8 @@ static void up_click_handler(ClickRecognizerRef recognizer, void *context) {
     #endif
   } else if (g_state.mode == MODE_ZONE) {
     if (g_state.btns_locked) return;
+    g_state.ignore_play_updates = false;
+    if (s_play_ignore_timer) { app_timer_cancel(s_play_ignore_timer); s_play_ignore_timer = NULL; }
     input_reset_zone_timer();
     ui_stop_marquee();
     comm_send_command("prev_zone");
@@ -414,6 +416,8 @@ static void down_click_handler(ClickRecognizerRef recognizer, void *context) {
     #endif
   } else if (g_state.mode == MODE_ZONE) {
     if (g_state.btns_locked) return;
+    g_state.ignore_play_updates = false;
+    if (s_play_ignore_timer) { app_timer_cancel(s_play_ignore_timer); s_play_ignore_timer = NULL; }
     input_reset_zone_timer();
     ui_stop_marquee();
     comm_send_command("next_zone");
@@ -480,9 +484,8 @@ static void select_double_click_handler(ClickRecognizerRef recognizer, void *con
   vibes_long_pulse();
   ui_stop_marquee();
   ui_show_temporary_message("Pausing All...", "");
-
-  g_state.track_buf[0] = '\0';
-  g_state.artist_buf[0] = '\0';
+  g_state.ignore_play_updates = false;
+  if (s_play_ignore_timer) { app_timer_cancel(s_play_ignore_timer); s_play_ignore_timer = NULL; }
 
   comm_send_command("pause_all");
 }
@@ -628,8 +631,8 @@ static void touch_handler(const TouchEvent *event, void *context) {
       s_touch_start_y = -1;
       ui_stop_marquee();
       ui_show_temporary_message("Pausing All...", "");
-      g_state.track_buf[0] = '\0';
-      g_state.artist_buf[0] = '\0';
+      g_state.ignore_play_updates = false;
+      if (s_play_ignore_timer) { app_timer_cancel(s_play_ignore_timer); s_play_ignore_timer = NULL; }
       comm_send_command("pause_all");
       return;
     }
@@ -676,6 +679,8 @@ static void touch_handler(const TouchEvent *event, void *context) {
       }
       else if (abs_dy > 30 && abs_dy > abs_dx) {
         vibes_short_pulse();
+        g_state.ignore_play_updates = false;
+        if (s_play_ignore_timer) { app_timer_cancel(s_play_ignore_timer); s_play_ignore_timer = NULL; }
         input_reset_zone_timer();
         ui_stop_marquee();
 
