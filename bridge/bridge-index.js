@@ -32,6 +32,20 @@ var core;
 var zones = {};
 var current_zone_id = null;
 
+var ROON_CORE_IP = (process.env.ROON_CORE_IP || "").trim();
+var RECONNECT_MIN_DELAY = 5000;
+var RECONNECT_MAX_DELAY = 30000;
+var DISCOVERY_WATCHDOG_INTERVAL = 30000;
+var CONNECT_HANDSHAKE_TIMEOUT = 15000;
+var SOOD_CORE_SERVICE_ID = "00720724-5143-4a9b-abac-0e50cba674bb";
+
+var ws_reconnect_timer = null;
+var ws_handshake_timer = null;
+var ws_reconnect_delay = RECONNECT_MIN_DELAY;
+var ws_current_moo = null;
+var discovery_retry_timer = null;
+var discovery_conn_started_at = new WeakMap();
+
 // ---------------------------------------------------------
 // ZONE SORTING & SELECTION LOGIC
 // ---------------------------------------------------------
@@ -85,6 +99,133 @@ function selectPlayingOrFirstZone(forcePlaying) {
 }
 
 // ---------------------------------------------------------
+// ROON CORE CONNECTION & RECOVERY HELPERS
+// ---------------------------------------------------------
+function clearDirectTimers() {
+    if (ws_reconnect_timer) {
+        clearTimeout(ws_reconnect_timer);
+        ws_reconnect_timer = null;
+    }
+    if (ws_handshake_timer) {
+        clearTimeout(ws_handshake_timer);
+        ws_handshake_timer = null;
+    }
+}
+
+function clearDiscoveryRetryTimer() {
+    if (discovery_retry_timer) {
+        clearTimeout(discovery_retry_timer);
+        discovery_retry_timer = null;
+    }
+}
+
+function isConnOpen(moo) {
+    return !!(moo && moo.transport && moo.transport._isonopencalled &&
+              moo.transport.ws && moo.transport.ws.readyState === 1);
+}
+
+function isConnClosedOrClosing(moo) {
+    return !moo || !moo.transport || !moo.transport.ws ||
+           moo.transport.ws.readyState >= 2;
+}
+
+function scheduleDirectReconnect(reason) {
+    if (!ROON_CORE_IP || core || ws_reconnect_timer) return;
+    var delay = ws_reconnect_delay;
+    ws_reconnect_delay = Math.min(ws_reconnect_delay * 2, RECONNECT_MAX_DELAY);
+    console.log("-> Scheduling Roon Core reconnect in " + (delay / 1000) + "s" + (reason ? " (" + reason + ")" : ""));
+    ws_reconnect_timer = setTimeout(() => {
+        ws_reconnect_timer = null;
+        if (!core) {
+            connectDirect();
+        }
+    }, delay);
+}
+
+function connectDirect() {
+    clearDirectTimers();
+    if (ws_current_moo) {
+        var oldMoo = ws_current_moo;
+        ws_current_moo = null;
+        try { oldMoo.transport.close(); } catch (e) {}
+    }
+
+    console.log("Connecting directly to Roon Core at " + ROON_CORE_IP + ":9330");
+    var moo;
+    moo = roon.ws_connect({
+        host: ROON_CORE_IP,
+        port: 9330,
+        onclose: () => {
+            if (ws_current_moo === moo) {
+                ws_current_moo = null;
+                clearDirectTimers();
+            }
+            scheduleDirectReconnect("connection closed");
+        },
+        onerror: () => {
+            if (ws_current_moo === moo) {
+                ws_current_moo = null;
+                clearDirectTimers();
+                try { moo.transport.close(); } catch (e) {}
+            }
+            scheduleDirectReconnect("connection error");
+        }
+    });
+    ws_current_moo = moo;
+
+    // Guard against hanging TCP handshakes (e.g., powered-off host dropping packets)
+    ws_handshake_timer = setTimeout(() => {
+        ws_handshake_timer = null;
+        if (ws_current_moo === moo && !core && !isConnOpen(moo)) {
+            console.log("-! Roon Core WebSocket handshake timed out");
+            ws_current_moo = null;
+            try { moo.transport.close(); } catch (e) {}
+            scheduleDirectReconnect("handshake timeout");
+        }
+    }, CONNECT_HANDSHAKE_TIMEOUT);
+}
+
+function triggerDiscoveryQuery() {
+    if (!roon || !roon._sood) return;
+    try {
+        roon._sood.query({ query_service_id: SOOD_CORE_SERVICE_ID });
+    } catch (e) {}
+}
+
+function scheduleDiscoveryRetry(delayMs) {
+    if (ROON_CORE_IP || core || discovery_retry_timer) return;
+    discovery_retry_timer = setTimeout(() => {
+        discovery_retry_timer = null;
+        if (!core) {
+            if (roon) roon.scan_count = -1;
+            pruneStaleDiscoveryConns();
+            triggerDiscoveryQuery();
+        }
+    }, delayMs || RECONNECT_MIN_DELAY);
+}
+
+function pruneStaleDiscoveryConns() {
+    if (!roon || !roon._sood_conns) return;
+    var now = Date.now();
+    Object.keys(roon._sood_conns).forEach(uid => {
+        var conn = roon._sood_conns[uid];
+        if (isConnOpen(conn)) return;
+
+        if (!discovery_conn_started_at.has(conn)) {
+            discovery_conn_started_at.set(conn, now);
+        }
+        var age = now - discovery_conn_started_at.get(conn);
+
+        // Work around node-roon-api skipping onclose when a WebSocket fails before onopen
+        if (isConnClosedOrClosing(conn) || age > CONNECT_HANDSHAKE_TIMEOUT) {
+            console.log("-! Clearing stale discovery connection: " + uid);
+            delete roon._sood_conns[uid];
+            try { if (conn && conn.transport) conn.transport.close(); } catch (e) {}
+        }
+    });
+}
+
+// ---------------------------------------------------------
 // ROON CORE PAIRING
 // ---------------------------------------------------------
 var roon = new RoonApi({
@@ -97,6 +238,9 @@ var roon = new RoonApi({
 
     core_paired: function(core_) {
         core = core_;
+        ws_reconnect_delay = RECONNECT_MIN_DELAY;
+        clearDirectTimers();
+        clearDiscoveryRetryTimer();
         console.log("-> Paired with Roon Core:", core.display_name);
 
         var transport = core.services.RoonApiTransport;
@@ -147,6 +291,28 @@ var roon = new RoonApi({
         console.log("-! Core Unpaired");
         core = undefined;
         zones = {};
+        current_zone_id = null;
+
+        if (ROON_CORE_IP) {
+            scheduleDirectReconnect("core unpaired");
+        } else {
+            if (roon) roon.scan_count = -1;
+            scheduleDiscoveryRetry(RECONNECT_MIN_DELAY);
+        }
+    },
+    moo_onerror: function(moo) {
+        // node-roon-api does not invoke onclose if a WebSocket errors before onopen,
+        // leaving a permanent stale entry in _sood_conns that blocks rediscovery.
+        if (!ROON_CORE_IP && roon && roon._sood_conns && moo && !isConnOpen(moo)) {
+            Object.keys(roon._sood_conns).forEach(uid => {
+                if (roon._sood_conns[uid] === moo) {
+                    console.log("-! Clearing failed discovery connection: " + uid);
+                    delete roon._sood_conns[uid];
+                }
+            });
+            try { if (moo.transport) moo.transport.close(); } catch (e) {}
+            scheduleDiscoveryRetry(RECONNECT_MIN_DELAY);
+        }
     }
 });
 
@@ -161,12 +327,20 @@ svc_status.set_status("Extension enabled", false);
 // ---------------------------------------------------------
 // DISCOVERY LOGIC (UDP vs Direct WebSocket)
 // ---------------------------------------------------------
-if (process.env.ROON_CORE_IP) {
-    console.log("Connecting directly to Roon Core at " + process.env.ROON_CORE_IP);
-    roon.ws_connect({ host: process.env.ROON_CORE_IP, port: 9330 });
+if (ROON_CORE_IP) {
+    connectDirect();
 } else {
     console.log("Starting UDP Discovery...");
     roon.start_discovery();
+    setInterval(() => {
+        if (!core) {
+            pruneStaleDiscoveryConns();
+            if (roon && roon._sood) {
+                try { roon._sood.initsocket(); } catch (e) {}
+            }
+            triggerDiscoveryQuery();
+        }
+    }, DISCOVERY_WATCHDOG_INTERVAL);
 }
 
 // ---------------------------------------------------------
